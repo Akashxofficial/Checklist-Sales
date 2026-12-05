@@ -164,6 +164,8 @@ function buildDepartmentGroups(dept, filteredItems, phases, showEmptySubheads) {
     }
   });
 
+  //
+
   return Array.from(groupsMap.values());
 }
 
@@ -1671,15 +1673,15 @@ export default function App() {
       </header>
 
       <main className={view === 'C' ? 'board-main' : ''}>
-            {
-              syncState.type === 'err' && (
-                <div className="note err">
-                  <span>{syncState.text}</span>
-                  <button type="button" className="b" onClick={loadData}>
-                    Retry
-                  </button>
-          </div>
-        )}
+        {
+          syncState.type === 'err' && (
+            <div className="note err">
+              <span>{syncState.text}</span>
+              <button type="button" className="b" onClick={loadData}>
+                Retry
+              </button>
+            </div>
+          )}
 
         {/* Top Pagination Bar */}
         {view !== 'P' ? (
