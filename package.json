@@ -1,0 +1,29 @@
+{
+  "name": "project-launch-checklist-mern",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Project Launch Checklist (Department & Phase wise) - Unified MERN Stack",
+  "scripts": {
+    "dev": "concurrently -n API,WEB -c cyan,green \"node --watch server.js\" \"vite\"",
+    "dev:server": "node --watch server.js",
+    "dev:client": "vite",
+    "build": "vite build",
+    "start": "node server.js",
+    "seed": "node server.js --seed",
+    "seed:wipe": "node server.js --seed --wipe"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "mongoose": "^8.12.1",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^4.3.4",
+    "concurrently": "^9.1.2",
+    "vite": "^6.2.0"
+  }
+}
