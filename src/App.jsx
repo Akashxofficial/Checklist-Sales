@@ -419,131 +419,7 @@ function SubheadAdder({ onAdd }) {
 }
 
 // ============================================================================
-// DEPARTMENT COLUMN CARD (Responsive Grid Board View)
-// ============================================================================
-function DepartmentColumn({
-  dept,
-  allItems,
-  groups,
-  onRemoveColumn,
-  onAddSubhead,
-  onRemoveSubhead,
-  onDeleteGroup,
-  onOpenAddItem,
-  onToggleDone,
-  onFieldChange,
-  onDeleteItem,
-}) {
-  const { total, done, pct } = calcProgress(allItems);
-  const isFull = total > 0 && done === total;
-
-  return (
-    <article className={`col-card${isFull ? ' full' : ''}`}>
-      <div className="col-head">
-        <div className="col-title-row">
-          <h2>{dept.name}</h2>
-          <button
-            type="button"
-            className="col-remove"
-            title={`Remove ${dept.name} column`}
-            onClick={() => onRemoveColumn(dept)}
-          >
-            Remove
-          </button>
-        </div>
-
-        <div className="col-meta">
-          <span className="cnt">
-            {done} / {total} ({pct}%)
-          </span>
-          <div className="mini">
-            <i style={{ width: `${pct}%` }} />
-          </div>
-        </div>
-
-        <div className="col-toolbar">
-          <SubheadAdder onAdd={(name) => onAddSubhead(dept.id, name)} />
-          <button
-            type="button"
-            className="mini-btn primary"
-            onClick={() => onOpenAddItem(dept.id, '')}
-          >
-            + Item
-          </button>
-        </div>
-      </div>
-
-      <div className="col-body">
-        {groups.length === 0 ? (
-          <div className="col-empty">
-            No items yet. Click <b>+ Subhead</b> or <b>+ Item</b> to start this column.
-          </div>
-        ) : (
-          groups.map((group) => (
-            <div key={group.key} className="subhead-block">
-              <div className="grp grp-flex">
-                <span className="grp-title">{group.label}</span>
-                <span className="grp-actions">
-                  <button
-                    type="button"
-                    className="grp-btn"
-                    title="Add item under this subhead"
-                    onClick={() => onOpenAddItem(dept.id, group.subheadName, group.phase)}
-                  >
-                    + Item
-                  </button>
-                  {group.isCustomSubhead ? (
-                    <button
-                      type="button"
-                      className="grp-btn del"
-                      title="Delete subhead"
-                      onClick={() => onRemoveSubhead(dept.id, group.subheadName)}
-                    >
-                      Delete
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      className="grp-btn del"
-                      title={`Delete all items in ${group.label}`}
-                      onClick={() =>
-                        onDeleteGroup({
-                          departmentId: dept.id,
-                          phase: group.phase,
-                          label: `${dept.name} — ${group.label}`,
-                          count: group.items.length,
-                        })
-                      }
-                    >
-                      Delete
-                    </button>
-                  )}
-                </span>
-              </div>
-              {group.items.length === 0 ? (
-                <div className="subhead-empty">No items under this subhead</div>
-              ) : (
-                group.items.map((item) => (
-                  <ChecklistRow
-                    key={item.itemId}
-                    item={item}
-                    showDept={false}
-                    onToggleDone={onToggleDone}
-                    onFieldChange={onFieldChange}
-                    onDelete={onDeleteItem}
-                  />
-                ))
-              )}
-            </div>
-          ))
-        )}
-      </div>
-    </article>
-  );
-}
-
-// ============================================================================
-// COLLAPSIBLE SECTION (By Department List & By Phase Views)
+// COLLAPSIBLE SECTION (By Department & By Phase Views)
 // ============================================================================
 function ChecklistSection({
   sectionKey,
@@ -992,7 +868,7 @@ export default function App() {
   const [departments, setDepartments] = useState([]);
   const [items, setItems] = useState([]);
 
-  const [view, setView] = useState('C'); // 'C' = Columns, 'D' = By department, 'P' = By phase
+  const [view, setView] = useState('D'); // 'D' = By department, 'P' = By phase
   const [query, setQuery] = useState('');
   const [filterStatus, setFilterStatus] = useState('all');
   const [filterOwner, setFilterOwner] = useState('all');
@@ -1500,7 +1376,7 @@ export default function App() {
             <div>
               <h1>Project Launch Checklist</h1>
               <p className="sub">
-                Department columns, custom subheads &amp; phase readiness tracker
+                Department-wise and phase-wise readiness tracker with custom subheads
               </p>
             </div>
 
@@ -1525,7 +1401,7 @@ export default function App() {
                 className="b primary"
                 onClick={() => setShowAddColumnModal(true)}
               >
-                + Column
+                + Department
               </button>
               <button
                 type="button"
@@ -1552,7 +1428,7 @@ export default function App() {
 
             <div className="kpi-pills">
               <div className="kpi-pill">
-                <small>Columns</small>
+                <small>Departments</small>
                 <b>{departments.length}</b>
               </div>
               <div className="kpi-pill">
@@ -1573,15 +1449,6 @@ export default function App() {
           <div className={`controls-panel${mobileFiltersOpen ? ' open' : ''}`}>
             <div className="ctl">
               <div className="tabs" role="tablist">
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={view === 'C'}
-                  className={view === 'C' ? 'on' : ''}
-                  onClick={() => setView('C')}
-                >
-                  Columns
-                </button>
                 <button
                   type="button"
                   role="tab"
@@ -1639,11 +1506,9 @@ export default function App() {
                 <option value="unassigned">Unassigned</option>
               </select>
 
-              {view !== 'C' && (
-                <button type="button" className="b" onClick={handleCollapseAll}>
-                  {allShut ? 'Expand all' : 'Collapse all'}
-                </button>
-              )}
+              <button type="button" className="b" onClick={handleCollapseAll}>
+                {allShut ? 'Expand all' : 'Collapse all'}
+              </button>
 
               <button type="button" className="b" onClick={handleCopyReport}>
                 Copy report
@@ -1672,26 +1537,25 @@ export default function App() {
         </div>
       </header>
 
-      <main className={view === 'C' ? 'board-main' : ''}>
-        {
-          syncState.type === 'err' && (
-            <div className="note err">
-              <span>{syncState.text}</span>
-              <button type="button" className="b" onClick={loadData}>
-                Retry
-              </button>
-            </div>
-          )}
+      <main>
+        {syncState.type === 'err' && (
+          <div className="note err">
+            <span>{syncState.text}</span>
+            <button type="button" className="b" onClick={loadData}>
+              Retry
+            </button>
+          </div>
+        )}
 
         {/* Top Pagination Bar */}
-        {view !== 'P' ? (
+        {view === 'D' ? (
           <PaginationBar
             page={safeDeptPage}
             totalPages={deptTotalPages}
             totalCount={departmentViews.length}
             pageSize={colPageSize}
             pageSizeOptions={[3, 4, 6, 8, 12, 0]}
-            unitLabel={view === 'C' ? 'columns' : 'departments'}
+            unitLabel="departments"
             onPageChange={handlePageChange}
             onPageSizeChange={setColPageSize}
           />
@@ -1708,11 +1572,11 @@ export default function App() {
           />
         )}
 
-        {view === 'C' ? (
-          <div className="board-grid">
+        {view === 'D' ? (
+          <div>
             {paginatedDepartments.length === 0 ? (
-              <div className="empty full-span">
-                No columns or items match these filters.
+              <div className="empty">
+                No departments or items match these filters.
                 {hasActiveFilter && (
                   <div style={{ marginTop: 10 }}>
                     <button type="button" className="b" onClick={resetFilters}>
@@ -1721,37 +1585,6 @@ export default function App() {
                   </div>
                 )}
               </div>
-            ) : (
-              paginatedDepartments.map((sec) => (
-                <DepartmentColumn
-                  key={sec.key}
-                  dept={sec.dept}
-                  allItems={sec.allItems}
-                  groups={sec.groups}
-                  onRemoveColumn={handleRemoveColumn}
-                  onAddSubhead={handleAddSubhead}
-                  onRemoveSubhead={handleRemoveSubhead}
-                  onDeleteGroup={handleDeleteGroup}
-                  onOpenAddItem={handleOpenAddItem}
-                  onToggleDone={handleToggleDone}
-                  onFieldChange={handleFieldChange}
-                  onDeleteItem={handleDeleteItem}
-                />
-              ))
-            )}
-            <button
-              type="button"
-              className="add-col-card"
-              onClick={() => setShowAddColumnModal(true)}
-            >
-              <span>+ Add New Column</span>
-              <small>Sales, Civil, Purchase, etc.</small>
-            </button>
-          </div>
-        ) : view === 'D' ? (
-          <div>
-            {paginatedDepartments.length === 0 ? (
-              <div className="empty">No departments or items match these filters.</div>
             ) : (
               paginatedDepartments.map((sec) => (
                 <ChecklistSection
@@ -1804,14 +1637,14 @@ export default function App() {
         )}
 
         {/* Bottom Pagination Bar */}
-        {view !== 'P' ? (
+        {view === 'D' ? (
           <PaginationBar
             page={safeDeptPage}
             totalPages={deptTotalPages}
             totalCount={departmentViews.length}
             pageSize={colPageSize}
             pageSizeOptions={[3, 4, 6, 8, 12, 0]}
-            unitLabel={view === 'C' ? 'columns' : 'departments'}
+            unitLabel="departments"
             onPageChange={handlePageChange}
             onPageSizeChange={setColPageSize}
           />
