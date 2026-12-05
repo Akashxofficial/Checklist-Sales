@@ -524,7 +524,17 @@ const departmentSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
-const Department = mongoose.model('Department', departmentSchema);
+const Department = mongoose.models.Department || mongoose.model('Department', departmentSchema);
+
+const syncStateSchema = new mongoose.Schema(
+  {
+    key: { type: String, required: true, unique: true },
+    version: { type: Number, default: 1 },
+  },
+  { timestamps: true }
+);
+
+const SyncState = mongoose.models.SyncState || mongoose.model('SyncState', syncStateSchema);
 
 const checklistItemSchema = new mongoose.Schema(
   {
@@ -547,7 +557,8 @@ const checklistItemSchema = new mongoose.Schema(
 );
 
 checklistItemSchema.index({ departmentOrder: 1, phase: 1, order: 1 });
-const ChecklistItem = mongoose.model('ChecklistItem', checklistItemSchema);
+const ChecklistItem =
+  mongoose.models.ChecklistItem || mongoose.model('ChecklistItem', checklistItemSchema);
 
 function buildSeedDepartments() {
   return DEPARTMENTS.map(({ id, name }, order) => ({
@@ -564,9 +575,11 @@ function buildSeedDepartments() {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FALLBACK_FILE = path.join(__dirname, 'data', 'checklist-db.json');
 
+const IS_VERCEL = Boolean(process.env.VERCEL);
 let storageMode = 'mongodb'; // 'mongodb' | 'local-json'
 let memoryDepartments = [];
 let memoryItems = [];
+let memoryVersion = 1;
 
 function sortDepartments(list) {
   return [...list].sort((a, b) => a.order - b.order);
@@ -579,32 +592,66 @@ function sortItems(list) {
 }
 
 function loadFallbackFile() {
+  if (IS_VERCEL) return;
   fs.mkdirSync(path.dirname(FALLBACK_FILE), { recursive: true });
   if (fs.existsSync(FALLBACK_FILE)) {
     const raw = JSON.parse(fs.readFileSync(FALLBACK_FILE, 'utf8'));
     if (Array.isArray(raw)) {
-      // Migrate older array-only fallback format
       memoryDepartments = sortDepartments(buildSeedDepartments());
       memoryItems = sortItems(raw.map((it) => ({ subhead: '', ...it })));
+      memoryVersion = 1;
       saveFallbackFile();
     } else {
       memoryDepartments = sortDepartments(raw.departments || buildSeedDepartments());
       memoryItems = sortItems((raw.items || []).map((it) => ({ subhead: '', ...it })));
+      memoryVersion = Number(raw.version) || 1;
     }
   } else {
     memoryDepartments = sortDepartments(buildSeedDepartments());
     memoryItems = sortItems(buildSeedItems().map((it) => ({ subhead: '', ...it })));
+    memoryVersion = 1;
     saveFallbackFile();
   }
 }
 
 function saveFallbackFile() {
+  if (IS_VERCEL) return;
   fs.mkdirSync(path.dirname(FALLBACK_FILE), { recursive: true });
   fs.writeFileSync(
     FALLBACK_FILE,
-    JSON.stringify({ departments: memoryDepartments, items: memoryItems }, null, 2),
+    JSON.stringify(
+      { version: memoryVersion, departments: memoryDepartments, items: memoryItems },
+      null,
+      2
+    ),
     'utf8'
   );
+}
+
+async function getVersion() {
+  if (storageMode === 'mongodb') {
+    const doc = await SyncState.findOneAndUpdate(
+      { key: 'global' },
+      { $setOnInsert: { key: 'global', version: 1 } },
+      { upsert: true, new: true }
+    ).lean();
+    return doc.version;
+  }
+  return memoryVersion;
+}
+
+async function bumpVersion() {
+  if (storageMode === 'mongodb') {
+    const doc = await SyncState.findOneAndUpdate(
+      { key: 'global' },
+      { $inc: { version: 1 } },
+      { upsert: true, new: true }
+    ).lean();
+    return doc.version;
+  }
+  memoryVersion += 1;
+  saveFallbackFile();
+  return memoryVersion;
 }
 
 const store = {
@@ -828,11 +875,54 @@ const store = {
 };
 
 // ============================================================================
-// 4. EXPRESS APP & REST API ROUTES
+// 4. SERVERLESS-SAFE DB INITIALIZATION (Cached across warm invocations)
 // ============================================================================
-const app = express();
 const PORT = process.env.PORT || 5000;
 const MONGODB_URI = process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/project_launch_checklist';
+
+async function ensureReady() {
+  if (globalThis.__checklistReady) return;
+  if (!globalThis.__checklistInitPromise) {
+    globalThis.__checklistInitPromise = (async () => {
+      if (IS_VERCEL && !process.env.MONGODB_URI) {
+        throw new Error('MONGODB_URI environment variable is required on Vercel.');
+      }
+      try {
+        if (mongoose.connection.readyState !== 1) {
+          await mongoose.connect(MONGODB_URI, {
+            serverSelectionTimeoutMS: 8000,
+            maxPoolSize: 10,
+          });
+        }
+        storageMode = 'mongodb';
+        const [existingDepts, existingItems] = await Promise.all([
+          Department.countDocuments(),
+          ChecklistItem.countDocuments(),
+        ]);
+        if (existingDepts === 0 || existingItems === 0) {
+          await store.reset(false);
+        }
+        await getVersion();
+        globalThis.__checklistReady = true;
+      } catch (err) {
+        if (IS_VERCEL) {
+          globalThis.__checklistInitPromise = null;
+          throw err;
+        }
+        storageMode = 'local-json';
+        console.warn(`MongoDB unavailable (${err.message}). Using local JSON fallback.`);
+        loadFallbackFile();
+        globalThis.__checklistReady = true;
+      }
+    })();
+  }
+  await globalThis.__checklistInitPromise;
+}
+
+// ============================================================================
+// 5. EXPRESS APP & REST API ROUTES
+// ============================================================================
+const app = express();
 
 app.use(
   cors({
@@ -841,19 +931,65 @@ app.use(
 );
 app.use(express.json());
 
-app.get('/api/health', (_req, res) => {
-  res.json({
-    ok: true,
-    storage: storageMode,
-    dbState: storageMode === 'mongodb' && mongoose.connection.readyState === 1 ? 'connected' : 'fallback-json',
-  });
+// Never cache API responses on Vercel Edge / browsers + ensure DB is ready
+app.use('/api', async (_req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+  try {
+    await ensureReady();
+    next();
+  } catch (err) {
+    res.status(503).json({ error: `Database unavailable: ${err.message}` });
+  }
+});
+
+app.get('/api/health', async (_req, res, next) => {
+  try {
+    const version = await getVersion();
+    res.json({
+      ok: true,
+      storage: storageMode,
+      version,
+      dbState: storageMode === 'mongodb' && mongoose.connection.readyState === 1 ? 'connected' : 'fallback-json',
+    });
+  } catch (err) {
+    next(err);
+  }
 });
 
 app.get('/api/checklist', async (_req, res, next) => {
   try {
-    const [departments, items] = await Promise.all([store.getDepartments(), store.getAll()]);
+    const [departments, items, version] = await Promise.all([
+      store.getDepartments(),
+      store.getAll(),
+      getVersion(),
+    ]);
     res.json({
       storage: storageMode,
+      version,
+      phases: PHASES,
+      departments,
+      items,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Lightweight real-time sync endpoint: only returns full payload when version changed
+app.get('/api/checklist/sync', async (req, res, next) => {
+  try {
+    const since = Number(req.query.since) || 0;
+    const version = await getVersion();
+    if (since && since === version) {
+      return res.json({ changed: false, version });
+    }
+    const [departments, items] = await Promise.all([store.getDepartments(), store.getAll()]);
+    res.json({
+      changed: true,
+      storage: storageMode,
+      version,
       phases: PHASES,
       departments,
       items,
@@ -871,7 +1007,8 @@ app.post('/api/departments', async (req, res, next) => {
       return res.status(400).json({ error: 'Column / department name is required' });
     }
     const created = await store.createDepartment({ name, subheads });
-    res.status(201).json(created);
+    const version = await bumpVersion();
+    res.status(201).json({ ...(created.toObject ? created.toObject() : created), version });
   } catch (err) {
     next(err);
   }
@@ -881,7 +1018,8 @@ app.delete('/api/departments/:id', async (req, res, next) => {
   try {
     const deleted = await store.deleteDepartment(req.params.id);
     if (!deleted) return res.status(404).json({ error: 'Department column not found' });
-    res.json({ deleted: true, id: req.params.id });
+    const version = await bumpVersion();
+    res.json({ deleted: true, id: req.params.id, version });
   } catch (err) {
     next(err);
   }
@@ -895,7 +1033,8 @@ app.post('/api/departments/:id/subheads', async (req, res, next) => {
     }
     const updated = await store.addSubhead(req.params.id, subhead);
     if (!updated) return res.status(404).json({ error: 'Department column not found' });
-    res.json(updated);
+    const version = await bumpVersion();
+    res.json({ ...updated, version });
   } catch (err) {
     next(err);
   }
@@ -907,7 +1046,8 @@ app.delete('/api/departments/:id/subheads', async (req, res, next) => {
     if (!subhead) return res.status(400).json({ error: 'Subhead name is required' });
     const updated = await store.removeSubhead(req.params.id, subhead);
     if (!updated) return res.status(404).json({ error: 'Department column not found' });
-    res.json(updated);
+    const version = await bumpVersion();
+    res.json({ ...updated, version });
   } catch (err) {
     next(err);
   }
@@ -922,7 +1062,8 @@ app.patch('/api/checklist/:itemId', async (req, res, next) => {
     }
     const updated = await store.updateOne(req.params.itemId, updates);
     if (!updated) return res.status(404).json({ error: 'Checklist item not found' });
-    res.json(updated);
+    const version = await bumpVersion();
+    res.json({ ...updated, version });
   } catch (err) {
     next(err);
   }
@@ -966,7 +1107,8 @@ app.post('/api/checklist', async (req, res, next) => {
       dueDate: String(dueDate).trim(),
       note: String(note).trim(),
     });
-    res.status(201).json(created);
+    const version = await bumpVersion();
+    res.status(201).json({ ...(created.toObject ? created.toObject() : created), version });
   } catch (err) {
     next(err);
   }
@@ -981,7 +1123,8 @@ app.delete('/api/checklist', async (req, res, next) => {
       return res.status(400).json({ error: 'Specify departmentId, phase, or subhead to delete' });
     }
     const deletedCount = await store.deleteManyByFilter({ departmentId, phase, subhead });
-    res.json({ deleted: true, deletedCount });
+    const version = await bumpVersion();
+    res.json({ deleted: true, deletedCount, version });
   } catch (err) {
     next(err);
   }
@@ -991,7 +1134,8 @@ app.delete('/api/checklist/:itemId', async (req, res, next) => {
   try {
     const deleted = await store.deleteOne(req.params.itemId);
     if (!deleted) return res.status(404).json({ error: 'Checklist item not found' });
-    res.json({ deleted: true, itemId: req.params.itemId });
+    const version = await bumpVersion();
+    res.json({ deleted: true, itemId: req.params.itemId, version });
   } catch (err) {
     next(err);
   }
@@ -1001,21 +1145,24 @@ app.post('/api/checklist/reset', async (req, res, next) => {
   try {
     const wipe = req.query.wipe === 'true' || req.body?.wipe === true;
     const count = await store.reset(wipe);
-    res.json({ ok: true, storage: storageMode, count });
+    const version = await bumpVersion();
+    res.json({ ok: true, storage: storageMode, count, version });
   } catch (err) {
     next(err);
   }
 });
 
-// Serve Vite production build from ./dist
-const distDir = path.join(__dirname, 'dist');
-app.use(express.static(distDir));
-app.get('*', (req, res, next) => {
-  if (req.path.startsWith('/api')) return next();
-  res.sendFile(path.join(distDir, 'index.html'), (err) => {
-    if (err) res.status(404).json({ error: 'Not found' });
+// Serve Vite production build from ./dist when running standalone (Vercel serves dist/ via CDN)
+if (!IS_VERCEL) {
+  const distDir = path.join(__dirname, 'dist');
+  app.use(express.static(distDir));
+  app.get('*', (req, res, next) => {
+    if (req.path.startsWith('/api')) return next();
+    res.sendFile(path.join(distDir, 'index.html'), (err) => {
+      if (err) res.status(404).json({ error: 'Not found' });
+    });
   });
-});
+}
 
 app.use((err, _req, res, _next) => {
   console.error(err);
@@ -1023,42 +1170,31 @@ app.use((err, _req, res, _next) => {
 });
 
 // ============================================================================
-// 5. STARTUP (Connect MongoDB or fall back to local JSON store)
+// 6. LOCAL DEV STARTUP & DEFAULT EXPORT FOR VERCEL SERVERLESS
 // ============================================================================
-const isDirectRun = path.resolve(process.argv[1] || '') === path.resolve(fileURLToPath(import.meta.url));
+const isDirectRun =
+  !IS_VERCEL && path.resolve(process.argv[1] || '') === path.resolve(fileURLToPath(import.meta.url));
 
 if (isDirectRun) {
   (async () => {
-    try {
-      await mongoose.connect(MONGODB_URI, { serverSelectionTimeoutMS: 8000 });
-      storageMode = 'mongodb';
-      console.log(`MongoDB connected: ${mongoose.connection.host}/${mongoose.connection.name}`);
-    } catch (err) {
-      storageMode = 'local-json';
-      console.warn(`MongoDB unavailable (${err.message}).`);
-      console.warn(`Using local JSON persistence at ${FALLBACK_FILE}. Start MongoDB or update MONGODB_URI in .env to switch to MongoDB.`);
-      loadFallbackFile();
-    }
+    await ensureReady();
 
     if (process.argv.includes('--seed')) {
       const wipe = process.argv.includes('--wipe');
       const total = await store.reset(wipe);
+      await bumpVersion();
       console.log(`${wipe ? 'Wiped and seeded' : 'Seeded'} ${total} checklist items (${storageMode}).`);
       if (storageMode === 'mongodb') await mongoose.disconnect();
       return;
     }
 
-    if (storageMode === 'mongodb') {
-      const existingDepts = await Department.countDocuments();
-      const existingItems = await ChecklistItem.countDocuments();
-      if (existingDepts === 0 || existingItems === 0) {
-        const total = await store.reset(false);
-        console.log(`Auto-seeded ${total} checklist items into MongoDB.`);
-      }
-    }
-
     app.listen(PORT, () => {
       console.log(`Server listening on http://localhost:${PORT} [storage: ${storageMode}]`);
     });
-  })();
+  })().catch((err) => {
+    console.error('Server startup failed:', err.message);
+    process.exit(1);
+  });
 }
+
+export default app;

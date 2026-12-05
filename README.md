@@ -1,44 +1,52 @@
-# Project Launch Checklist (Unified MERN Stack)
+# Project Launch Checklist (Unified MERN Stack — Vercel Ready)
 
-Department-wise and phase-wise Project Launch Checklist implemented with **MongoDB**, **Express**, **React (Vite)**, and **Node.js** in a single unified project structure (one `package.json`, one `server.js` backend, and one `src/App.jsx` frontend).
+Department-wise and phase-wise Project Launch Checklist built with **MongoDB Atlas**, **Express**, **React (Vite)**, and **Node.js**, configured for one-click **Vercel** deployment with real-time multi-user sync.
 
 ## Project Structure
 
 ```text
-├── package.json       # Single package.json for both backend & frontend
-├── .env               # PORT, MONGODB_URI, CLIENT_ORIGIN
-├── vite.config.js     # Vite config with /api proxy -> http://localhost:5000
+├── package.json       # Single package.json for backend & frontend
+├── vercel.json        # Vercel build, SPA rewrites & /api/* serverless routing
+├── api/
+│   └── index.js       # Vercel Serverless Function entrypoint (exports Express app)
+├── server.js          # Express API, cached Mongoose connection, SyncState versioning, seed data
+├── vite.config.js     # Vite dev proxy (/api -> http://localhost:5000)
 ├── index.html         # React entry HTML
-├── server.js          # Combined backend: MongoDB, Mongoose model, 381 seed items, REST API & static dist
+├── .env               # Local environment variables (gitignored)
 └── src/
     ├── main.jsx       # React mount entry
-    ├── App.jsx        # Combined frontend: API client, checklist views, filters, add-item modal
-    └── styles.css     # Light/dark theme styles
+    ├── App.jsx        # Responsive UI, pagination, real-time sync engine
+    └── styles.css     # Light/dark responsive design system
 ```
 
-## Setup & Running
+## Real-Time Sync Architecture
+- **Atomic Revision Versioning (`SyncState`)**: Every mutation (`PATCH`, `POST`, `DELETE`) atomically increments a monotonic `version` in MongoDB.
+- **Lightweight Delta Sync (`GET /api/checklist/sync?since=<version>`)**: Clients poll every 3s while the tab is visible; when unchanged, the server responds with a ~35-byte `{ changed: false, version }` payload without scanning collections.
+- **Instant Cross-Tab Sync**: `BroadcastChannel` propagates edits across open browser tabs in 0ms.
+- **Conflict-Safe Merging**: In-flight local edits (`pendingItemsRef`) are protected so background sync never overwrites an item you are currently editing.
+- **Zero Stale CDN Caching**: All `/api/*` endpoints send `Cache-Control: no-store`.
 
-### 1. Prerequisites
-- Node.js 18+
-- MongoDB running locally (`mongodb://127.0.0.1:27017`) or a MongoDB Atlas connection string in `.env`.
+## Local Development
 
-### 2. Install Dependencies
 ```bash
 npm install
-```
-
-### 3. Run in Development
-```bash
 npm run dev
 ```
-- Frontend (Vite): `http://localhost:5173`
-- Backend API (Express): `http://localhost:5000/api/checklist`
+- Frontend: `http://localhost:5173`
+- Backend API: `http://localhost:5000/api/checklist`
 
-> On first startup, `server.js` automatically seeds all 381 checklist items (16 departments, 5 phases) into MongoDB if the collection is empty. You can also run `npm run seed` or `npm run seed:wipe` to reset progress.
+## Deploying to Vercel
 
-### 4. Production Build
-```bash
-npm run build
-npm start
-```
-`server.js` serves the built `dist/` bundle and the `/api/*` endpoints from a single server.
+### 1. MongoDB Atlas Network Access
+In MongoDB Atlas → **Network Access** → **Add IP Address** → allow `0.0.0.0/0` so Vercel Serverless Functions can connect from any region.
+
+### 2. Set Environment Variables in Vercel
+Add the following Environment Variable in **Vercel Project Settings → Environment Variables** (for Production, Preview, and Development):
+- `MONGODB_URI`: `mongodb+srv://<user>:<password>@<cluster>.mongodb.net/project_launch_checklist?retryWrites=true&w=majority`
+
+### 3. Deploy
+- **Via Git**: Push to GitHub/GitLab/Bitbucket and import the repo in Vercel — `vercel.json` automatically builds `dist/` and deploys `api/index.js`.
+- **Via CLI**:
+  ```bash
+  npx vercel --prod
+  ```

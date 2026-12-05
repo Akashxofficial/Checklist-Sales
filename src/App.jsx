@@ -18,8 +18,16 @@ const QUICK_DEPARTMENTS = ['Civil', 'Purchase', 'Sales', 'Electrical', 'Architec
 // API HELPERS
 // ============================================================================
 async function fetchChecklist() {
-  const res = await fetch(`${API_BASE}/checklist`);
+  const res = await fetch(`${API_BASE}/checklist`, { cache: 'no-store' });
   if (!res.ok) throw new Error(`Failed to load checklist (${res.status})`);
+  return res.json();
+}
+
+async function syncChecklist(sinceVersion) {
+  const res = await fetch(`${API_BASE}/checklist/sync?since=${encodeURIComponent(sinceVersion || 0)}`, {
+    cache: 'no-store',
+  });
+  if (!res.ok) throw new Error(`Sync failed (${res.status})`);
   return res.json();
 }
 
@@ -1007,6 +1015,22 @@ export default function App() {
 
   const timersRef = useRef({});
   const toastTimerRef = useRef(null);
+  const versionRef = useRef(0);
+  const pendingItemsRef = useRef(new Set());
+  const channelRef = useRef(null);
+  const syncingRef = useRef(false);
+
+  // Notify other tabs in the same browser instantly
+  const broadcastMutation = useCallback((version) => {
+    if (version && version > versionRef.current) {
+      versionRef.current = version;
+    }
+    try {
+      channelRef.current?.postMessage({ type: 'sync', version: versionRef.current });
+    } catch {
+      // BroadcastChannel unsupported or closed
+    }
+  }, []);
 
   // Apply theme attribute on <html>
   useEffect(() => {
@@ -1032,53 +1056,122 @@ export default function App() {
   const loadData = useCallback(async () => {
     try {
       const data = await fetchChecklist();
+      versionRef.current = data.version || 1;
       setPhases(data.phases || {});
       setDepartments(data.departments || []);
       setItems(data.items || []);
-      const isMongo = data.storage === 'mongodb';
-      setSyncState({
-        type: 'info',
-        text: isMongo
-          ? 'Connected to MongoDB Atlas — all changes sync automatically.'
-          : 'Saved locally (data/checklist-db.json) — MongoDB offline.',
-      });
+      setSyncState({ type: 'info', text: '' });
     } catch (err) {
       setSyncState({
         type: 'err',
-        text: `Could not connect to backend API (${err.message}). Make sure the Express server is running (npm run dev).`,
+        text: `Could not connect to backend API (${err.message}).`,
       });
+    }
+  }, []);
+
+  // Real-time delta sync (safe against overwriting in-flight local edits)
+  const runRealtimeSync = useCallback(async () => {
+    if (syncingRef.current || document.visibilityState === 'hidden' || !navigator.onLine) return;
+    syncingRef.current = true;
+    try {
+      const data = await syncChecklist(versionRef.current);
+      if (data.version && data.version > versionRef.current) {
+        versionRef.current = data.version;
+      }
+      if (data.changed) {
+        setPhases(data.phases || {});
+        setDepartments(data.departments || []);
+        setItems((prev) => {
+          if (pendingItemsRef.current.size === 0) return data.items || [];
+          const localById = new Map(prev.map((it) => [it.itemId, it]));
+          return (data.items || []).map((remote) =>
+            pendingItemsRef.current.has(remote.itemId) && localById.has(remote.itemId)
+              ? localById.get(remote.itemId)
+              : remote
+          );
+        });
+      }
+      setSyncState((prev) => (prev.type === 'err' ? { type: 'info', text: '' } : prev));
+    } catch {
+      // Silent retry on transient network hiccup; explicit error shown on offline/mutations
+    } finally {
+      syncingRef.current = false;
     }
   }, []);
 
   useEffect(() => {
     loadData();
+
+    // Cross-tab instant sync via BroadcastChannel
+    if (typeof BroadcastChannel !== 'undefined') {
+      const ch = new BroadcastChannel('checklist-realtime-sync');
+      channelRef.current = ch;
+      ch.onmessage = (ev) => {
+        if (ev.data?.type === 'sync') {
+          runRealtimeSync();
+        }
+      };
+    }
+
+    // Visibility-aware 3s real-time sync loop for multi-user updates on Vercel
+    const intervalId = setInterval(runRealtimeSync, 3000);
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') runRealtimeSync();
+    };
+    const handleOnline = () => {
+      setSyncState({ type: 'info', text: '' });
+      runRealtimeSync();
+    };
+    const handleOffline = () => {
+      setSyncState({ type: 'err', text: 'You are offline. Changes will sync once reconnected.' });
+    };
+
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('focus', runRealtimeSync);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+
     return () => {
+      clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('focus', runRealtimeSync);
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+      channelRef.current?.close();
       Object.values(timersRef.current).forEach(clearTimeout);
       clearTimeout(toastTimerRef.current);
     };
-  }, [loadData]);
+  }, [loadData, runRealtimeSync]);
 
   // Reset to page 1 when filters or view change
   useEffect(() => {
     setPage(1);
   }, [view, query, filterStatus, filterOwner, filterPhase, colPageSize, phaseItemPageSize]);
 
-  const persistUpdate = useCallback((itemId, patch, immediate = false) => {
-    const run = async () => {
-      try {
-        await updateChecklistItem(itemId, patch);
-      } catch (err) {
-        setSyncState({ type: 'err', text: `Failed to save change for ${itemId}: ${err.message}` });
-      }
-    };
+  const persistUpdate = useCallback(
+    (itemId, patch, immediate = false) => {
+      pendingItemsRef.current.add(itemId);
+      const run = async () => {
+        try {
+          const updated = await updateChecklistItem(itemId, patch);
+          broadcastMutation(updated.version);
+        } catch (err) {
+          setSyncState({ type: 'err', text: `Failed to save change for ${itemId}: ${err.message}` });
+        } finally {
+          pendingItemsRef.current.delete(itemId);
+        }
+      };
 
-    clearTimeout(timersRef.current[itemId]);
-    if (immediate) {
-      run();
-    } else {
-      timersRef.current[itemId] = setTimeout(run, 500);
-    }
-  }, []);
+      clearTimeout(timersRef.current[itemId]);
+      if (immediate) {
+        run();
+      } else {
+        timersRef.current[itemId] = setTimeout(run, 450);
+      }
+    },
+    [broadcastMutation]
+  );
 
   const handleToggleDone = useCallback(
     (itemId, done) => {
@@ -1100,9 +1193,10 @@ export default function App() {
     async (payload) => {
       const created = await createDepartment(payload);
       setDepartments((prev) => [...prev, created]);
+      broadcastMutation(created.version);
       showToast(`Column "${created.name}" added`);
     },
-    [showToast]
+    [showToast, broadcastMutation]
   );
 
   const handleRemoveColumn = useCallback(
@@ -1113,15 +1207,16 @@ export default function App() {
       );
       if (!confirmed) return;
       try {
-        await deleteDepartment(dept.id);
+        const res = await deleteDepartment(dept.id);
         setDepartments((prev) => prev.filter((d) => d.id !== dept.id));
         setItems((prev) => prev.filter((i) => i.departmentId !== dept.id));
+        broadcastMutation(res.version);
         showToast(`Column "${dept.name}" removed`);
       } catch (err) {
         showToast(`Remove failed: ${err.message}`);
       }
     },
-    [items, showToast]
+    [items, showToast, broadcastMutation]
   );
 
   const handleAddSubhead = useCallback(
@@ -1129,12 +1224,13 @@ export default function App() {
       try {
         const updated = await addDepartmentSubhead(deptId, subhead);
         setDepartments((prev) => prev.map((d) => (d.id === deptId ? updated : d)));
+        broadcastMutation(updated.version);
         showToast(`Subhead "${subhead}" added`);
       } catch (err) {
         showToast(`Failed: ${err.message}`);
       }
     },
-    [showToast]
+    [showToast, broadcastMutation]
   );
 
   const handleRemoveSubhead = useCallback(
@@ -1151,12 +1247,13 @@ export default function App() {
             i.departmentId === deptId && i.subhead === subhead ? { ...i, subhead: '' } : i
           )
         );
+        broadcastMutation(updated.version);
         showToast(`Subhead "${subhead}" removed`);
       } catch (err) {
         showToast(`Failed: ${err.message}`);
       }
     },
-    [showToast]
+    [showToast, broadcastMutation]
   );
 
   const handleOpenAddItem = useCallback((departmentId = '', subhead = '', phase = 1) => {
@@ -1180,9 +1277,10 @@ export default function App() {
           )
         );
       }
+      broadcastMutation(created.version);
       showToast('Checklist item added');
     },
-    [showToast]
+    [showToast, broadcastMutation]
   );
 
   const handleDeleteItem = useCallback(
@@ -1190,14 +1288,15 @@ export default function App() {
       const confirmed = window.confirm(`Delete item "${item.text}"?`);
       if (!confirmed) return;
       try {
-        await deleteChecklistItem(item.itemId);
+        const res = await deleteChecklistItem(item.itemId);
         setItems((prev) => prev.filter((it) => it.itemId !== item.itemId));
+        broadcastMutation(res.version);
         showToast('Item deleted');
       } catch (err) {
         showToast(`Delete failed: ${err.message}`);
       }
     },
-    [showToast]
+    [showToast, broadcastMutation]
   );
 
   const handleDeleteGroup = useCallback(
@@ -1205,7 +1304,7 @@ export default function App() {
       const confirmed = window.confirm(`Delete all ${count} item(s) in "${label}"?`);
       if (!confirmed) return;
       try {
-        await deleteChecklistGroup({ departmentId, phase, subhead });
+        const res = await deleteChecklistGroup({ departmentId, phase, subhead });
         setItems((prev) =>
           prev.filter((it) => {
             if (departmentId && it.departmentId !== departmentId) return true;
@@ -1214,12 +1313,13 @@ export default function App() {
             return false;
           })
         );
+        broadcastMutation(res.version);
         showToast(`Deleted "${label}"`);
       } catch (err) {
         showToast(`Delete failed: ${err.message}`);
       }
     },
-    [showToast]
+    [showToast, broadcastMutation]
   );
 
   const hasActiveFilter = Boolean(
